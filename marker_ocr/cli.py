@@ -15,9 +15,13 @@ from marker_ocr.processor import OCRProcessor
 from marker_ocr.processor import console as proc_console
 from marker_ocr.utils import (
     SUPPORTED_EXTENSIONS,
+    format_actionable_error,
     format_file_size,
     get_pdf_page_count,
+    is_image_file,
     is_pdf_file,
+    is_supported_file,
+    redact_credentials,
     setup_logging,
 )
 
@@ -28,9 +32,18 @@ console = Console()
 @click.argument("input_path", type=click.Path(path_type=Path), required=False)
 @click.option(
     "-o",
+    "--output",
     "--output-dir",
+    "output_dir",
     type=click.Path(path_type=Path),
-    help="Output directory for results",
+    default=None,
+    help="Output root (default: <input-parent>/ocr/). Writes <stem>/<stem>.md per document.",
+)
+@click.option(
+    "--model",
+    type=str,
+    default=None,
+    help="Model identifier to record and fingerprint (default: marker / $MARKER_MODEL)",
 )
 @click.option(
     "--pages",
@@ -80,6 +93,7 @@ console = Console()
 def cli(
     input_path: Path | None,
     output_dir: Path | None,
+    model: str | None,
     pages: str | None,
     force_ocr: bool,
     reprocess: bool,
@@ -89,12 +103,13 @@ def cli(
     device: str | None,
     info: bool,
 ) -> None:
-    """Marker OCR - Extract text from PDFs using Marker's layout-aware pipeline.
+    """Marker OCR - Extract text from PDFs and page images using Marker.
 
     \b
     Examples:
         marker-ocr paper.pdf
         marker-ocr ./papers/ -o ./results/
+        marker-ocr ./page_images/ -o ./results/
         marker-ocr paper.pdf --pages 0-5
         marker-ocr paper.pdf --force-ocr
         marker-ocr --info
@@ -114,21 +129,23 @@ def cli(
         ctx = click.get_current_context()
         raise click.UsageError("Missing argument 'INPUT_PATH'.", ctx=ctx)
 
-    # Validate input
+    # Validate input (errors always go to stderr, even under --quiet).
     if not input_path.exists():
-        console.print(f"[red]Error:[/red] Input path does not exist: {input_path}")
+        click.echo(f"Error: Input path does not exist: {input_path}", err=True)
         sys.exit(1)
 
-    # A single file passed directly must be a PDF (directory inputs are filtered
-    # by extension downstream; a bare non-PDF would otherwise be handed to marker).
-    if input_path.is_file() and not is_pdf_file(input_path):
-        console.print(f"[red]Error:[/red] Unsupported file type (expected PDF): {input_path}")
+    if input_path.is_file() and not is_supported_file(input_path):
+        click.echo(
+            f"Error: Unsupported file type '{input_path.suffix}' "
+            f"(expected PDF or image): {input_path}",
+            err=True,
+        )
         sys.exit(1)
 
-    # Set quiet mode on processor console too
-    if quiet:
-        proc_console.quiet = True
-        console.quiet = True
+    # Set quiet mode on both consoles explicitly so a prior in-process
+    # invocation never leaks quiet=True into subsequent runs.
+    proc_console.quiet = quiet
+    console.quiet = quiet
 
     # Handle --dry-run (no model loading needed)
     if dry_run:
@@ -136,14 +153,16 @@ def cli(
         return
 
     try:
-        config = Config(
-            pages=pages,
-            force_ocr=force_ocr,
-            device=device if device != "auto" else None,
-            verbose=verbose,
-            quiet=quiet,
-            output_dir=output_dir,
-        )
+        config = Config.from_env()
+        if model is not None:
+            config.model = model
+        config.pages = pages
+        config.force_ocr = force_ocr
+        if device is not None:
+            config.device = None if device == "auto" else device
+        config.verbose = verbose
+        config.quiet = quiet
+        config.output_dir = output_dir
 
         # Must set TORCH_DEVICE before any marker imports
         config.apply_device()
@@ -151,7 +170,10 @@ def cli(
         if not quiet:
             console.print(f"[bold blue]Marker OCR[/bold blue] [dim]v{__version__}[/dim]")
             device_info = os.environ.get("TORCH_DEVICE", "auto")
-            console.print(f"[dim]Loading models (Surya + Texify) on {device_info}...[/dim]\n")
+            console.print(
+                f"[dim]Loading models (Surya + Texify, model={config.resolved_model}) "
+                f"on {device_info}...[/dim]\n"
+            )
 
         processor = OCRProcessor(config)
         outcome = processor.process(
@@ -167,23 +189,35 @@ def cli(
         else:
             console.print("\n[bold green]Done![/bold green]\n")
 
+        # Failure diagnostics ALWAYS go to stderr (even under -q) with a clean
+        # single-line actionable reason on the last line for socr/script parsing.
+        if outcome.has_failures:
+            summary = "; ".join(format_actionable_error(f) for f in outcome.failures)
+            click.echo(
+                f"marker-ocr: {outcome.failed} failed, {outcome.partial} partial: {summary}",
+                err=True,
+            )
+
         # Uniform exit policy (canon SYS-02): nonzero if any file failed,
         # across both single-file and batch runs.
         if outcome.exit_code != 0:
             sys.exit(outcome.exit_code)
 
     except ValueError as e:
-        console.print(f"\n[red]Error:[/red] {e}\n")
+        click.echo(f"Error: {format_actionable_error(e)}", err=True)
         sys.exit(1)
     except KeyboardInterrupt:
-        console.print("\n[yellow]Interrupted[/yellow]\n")
+        click.echo("Interrupted", err=True)
         sys.exit(130)
     except Exception as e:
-        console.print(f"\n[red]Error:[/red] {e}\n")
         if verbose:
+            import io
             import traceback
 
-            traceback.print_exc()
+            buf = io.StringIO()
+            traceback.print_exc(file=buf)
+            click.echo(redact_credentials(buf.getvalue()).rstrip(), err=True)
+        click.echo(f"Error: {format_actionable_error(e)}", err=True)
         sys.exit(1)
 
 
@@ -210,7 +244,15 @@ def _dry_run(input_path: Path, output_dir: Path | None = None) -> None:
     for f in files:
         size = f.stat().st_size
         total_size += size
-        page_count = str(get_pdf_page_count(f)) if is_pdf_file(f) else "-"
+        if is_pdf_file(f):
+            try:
+                page_count = str(get_pdf_page_count(f))
+            except Exception:
+                page_count = "?"
+        elif is_image_file(f):
+            page_count = "1"
+        else:
+            page_count = "-"
         table.add_row(f.name, format_file_size(size), page_count)
 
     console.print(table)
@@ -268,7 +310,7 @@ def _show_info() -> None:
         console.print("[yellow]marker-pdf not installed[/yellow]")
 
     console.print()
-    console.print("[bold]Supported Formats:[/bold] PDF")
+    console.print("[bold]Supported Formats:[/bold] PDF, JPG, PNG, WEBP, GIF, BMP, TIFF")
     console.print("[bold]Models:[/bold] Surya (layout/OCR), Texify (equations)")
     console.print()
 

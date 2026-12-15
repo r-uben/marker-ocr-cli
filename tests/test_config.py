@@ -32,6 +32,11 @@ class TestConfigDefaults:
         config = Config()
         assert config.verbose is False
 
+    def test_default_model_none_resolves_to_marker(self):
+        config = Config()
+        assert config.model is None
+        assert config.resolved_model == "marker"
+
 
 class TestConfigCustom:
     """Tests for custom configuration."""
@@ -44,9 +49,27 @@ class TestConfigCustom:
         config = Config(force_ocr=True)
         assert config.force_ocr is True
 
-    def test_from_env_returns_defaults(self):
+    def test_custom_model(self):
+        config = Config(model="marker-custom")
+        assert config.resolved_model == "marker-custom"
+
+    def test_from_env_returns_defaults(self, monkeypatch):
+        monkeypatch.delenv("MARKER_MODEL", raising=False)
+        monkeypatch.delenv("TORCH_DEVICE", raising=False)
         config = Config.from_env()
         assert config.pages is None
+        assert config.resolved_model == "marker"
+
+    def test_from_env_reads_marker_model(self, monkeypatch):
+        monkeypatch.setenv("MARKER_MODEL", "marker-v2")
+        config = Config.from_env()
+        assert config.resolved_model == "marker-v2"
+
+    def test_invalid_page_range_raises(self):
+        with pytest.raises(ValueError, match="Invalid page range"):
+            Config(pages="5-2").parse_page_range()
+        with pytest.raises(ValueError):
+            Config(pages="-1").parse_page_range()
 
 
 class TestConfigFileValidation:

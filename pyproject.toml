@@ -27,19 +27,19 @@ classifiers = [
 
 dependencies = [
     "ocr-output-contract @ git+https://github.com/r-uben/ocr-output-contract@v0.1.3",
-    "marker-pdf>=0.4.0",
-    "click>=8.1.0",
-    "rich>=13.0.0",
-    "pillow>=10.0.0",
-    "pypdf>=3.0.0",
+    "marker-pdf>=1.10.0",
+    "click>=8.2.0",
+    "rich>=13.7.0",
+    "pillow>=10.1.0,<11.0.0",
+    "pypdf>=4.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-cov>=4.0.0",
+    "pytest>=8.0.0",
+    "pytest-cov>=4.1.0",
     "ruff>=0.8.0",
-    "mypy>=1.0.0",
+    "mypy>=1.8.0",
 ]
 
 [project.scripts]
@@ -63,10 +63,10 @@ allow-direct-references = true
 
 [dependency-groups]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-cov>=4.0.0",
+    "pytest>=8.0.0",
+    "pytest-cov>=4.1.0",
     "ruff>=0.8.0",
-    "mypy>=1.0.0",
+    "mypy>=1.8.0",
 ]
 
 [tool.ruff]
@@ -85,6 +85,7 @@ markers = [
     "unit: unit tests (run by default)",
     "integration: integration tests requiring GPU and models",
 ]
+addopts = "-m 'not integration'"
 
 [tool.coverage.run]
 source = ["marker_ocr"]

@@ -150,3 +150,25 @@ class TestOCRProcessorSaveResults:
         content = processor.save_results(result, output_root, "sample.pdf").read_text()
         assert "## Page 3" in content
         assert "## Page 5" in content
+
+    def test_save_results_does_not_write_failure_placeholder(self, tmp_path, sample_pdf):
+        processor = self._make_processor(Config())
+        output_root = tmp_path / "ocr"
+        stale = output_root / "sample" / "sample.md"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale content", encoding="utf-8")
+
+        failed = OCRResult(
+            file_path=sample_pdf, pages=[], success=False, error="Marker conversion failed"
+        )
+        returned = processor.save_results(failed, output_root, "sample.pdf")
+
+        assert returned == stale
+        assert not stale.exists()
+
+    def test_validate_file_size_failure_returns_failed_result(self, tmp_path, sample_pdf):
+        processor = self._make_processor(Config(max_file_size_mb=0.000001))
+        result = processor.process_file(sample_pdf, show_progress=False)
+        assert result.success is False
+        assert result.status is Status.FAILED
+        assert result.error and "exceeds maximum" in result.error

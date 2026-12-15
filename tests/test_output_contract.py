@@ -525,3 +525,157 @@ class TestOutputRootSelfIngestion:
 
         idx = RootIndex(out_root)
         assert set(idx.files.keys()) == {"a.pdf"}
+
+
+class TestImageAndImageDirConformance:
+    """Canonical output-contract conformance for single images and image dirs."""
+
+    def test_single_image_conforms_with_canonical_suffix_folder(self, processor, tmp_path):
+        img = tmp_path / "page_0002.png"
+        Image.new("RGB", (24, 24), color="white").save(img)
+        out = tmp_path / "out"
+        processor._converter.return_value = _rendered(_paginated_markdown(1))
+
+        outcome = processor.process(img, output_path=out)
+        assert outcome.exit_code == 0
+
+        assert_conforms(
+            out,
+            [ExpectedDoc(rel_key="page_0002.png", pages=1, status="completed")],
+            require_failures_nonzero_exit=False,
+        )
+        assert (out / "page_0002_png" / "page_0002.md").exists()
+        assert not (out / "page_0002" / "page_0002.md").exists()
+
+    def test_image_dir_conforms_for_socr_per_page_png_mode(self, processor, tmp_path):
+        images_dir = tmp_path / "images"
+        images_dir.mkdir()
+        Image.new("RGB", (24, 24), color="white").save(images_dir / "page_0001.png")
+        Image.new("RGB", (24, 24), color="white").save(images_dir / "page_0002.png")
+        out = tmp_path / "out"
+        processor._converter.return_value = _rendered(_paginated_markdown(1))
+
+        outcome = processor.process(images_dir, output_path=out)
+        assert outcome.exit_code == 0
+
+        assert_conforms(
+            out,
+            [
+                ExpectedDoc(rel_key="page_0001.png", pages=1, status="completed"),
+                ExpectedDoc(rel_key="page_0002.png", pages=1, status="completed"),
+            ],
+            require_failures_nonzero_exit=False,
+        )
+        assert (out / "page_0001_png" / "page_0001.md").exists()
+        assert (out / "page_0002_png" / "page_0002.md").exists()
+        assert not (out / "page_0002" / "page_0002.md").exists()
+
+    def test_image_dir_partial_failure_no_placeholder_and_nonzero_exit(self, processor, tmp_path):
+        images_dir = tmp_path / "images"
+        images_dir.mkdir()
+        Image.new("RGB", (24, 24), color="white").save(images_dir / "page_0001.png")
+        Image.new("RGB", (24, 24), color="white").save(images_dir / "page_0002.png")
+        out = tmp_path / "out"
+
+        def convert_side_effect(path_str: str):
+            if path_str.endswith("page_0002.png"):
+                raise RuntimeError("CUDA OOM on page 2")
+            return _rendered(_paginated_markdown(1))
+
+        processor._converter.side_effect = convert_side_effect
+
+        outcome = processor.process(images_dir, output_path=out)
+        assert outcome.exit_code == 1
+        assert outcome.completed == 1
+        assert outcome.failed == 1
+
+        assert_conforms(
+            out,
+            [
+                ExpectedDoc(rel_key="page_0001.png", pages=1, status="completed"),
+                ExpectedDoc(rel_key="page_0002.png", status="failed"),
+            ],
+            require_failures_nonzero_exit=True,
+        )
+        assert (out / "page_0001_png" / "page_0001.md").exists()
+        # No *[OCR Failed]* placeholder written for failed page_0002.png
+        assert not (out / "page_0002_png" / "page_0002.md").exists()
+        import json
+
+        failed_meta = json.loads((out / "page_0002_png" / "metadata.json").read_text())
+        assert failed_meta["status"] == "failed"
+        assert failed_meta["output_path"] == ""
+        assert "CUDA OOM" in failed_meta["error"]
+
+    def test_image_dir_rerun_excludes_default_ocr_dir(self, processor, tmp_path):
+        images_dir = tmp_path / "scans"
+        images_dir.mkdir()
+        Image.new("RGB", (24, 24), color="white").save(images_dir / "page_0001.png")
+        marker_key = "_page_0_Figure_0.png"
+        processor._converter.return_value = _rendered(
+            _paginated_markdown(1, inline_images={0: marker_key}),
+            images={marker_key: Image.new("RGB", (10, 10), color="blue")},
+        )
+
+        first = processor.process(images_dir)  # default <images_dir>/ocr/
+        assert first.completed == 1
+        out_root = images_dir / "ocr"
+        assert (out_root / "page_0001_png" / "figures" / "figure_1_page1.png").exists()
+
+        second = processor.process(images_dir)
+        assert second.completed == 1
+        assert second.failed == 0
+        from ocr_output_contract import RootIndex
+
+        assert set(RootIndex(out_root).files.keys()) == {"page_0001.png"}
+
+    def test_model_override_recorded_and_invalidates_cache(self, tmp_path):
+        img = tmp_path / "page_0001.png"
+        Image.new("RGB", (24, 24), color="white").save(img)
+        out = tmp_path / "out"
+
+        with patch.object(OCRProcessor, "_load_models"):
+            proc1 = OCRProcessor(Config(model="marker-a"))
+            proc1._converter = MagicMock(return_value=_rendered(_paginated_markdown(1)))
+            assert proc1.process(img, output_path=out).exit_code == 0
+
+            proc2 = OCRProcessor(Config(model="marker-b"))
+            proc2._converter = MagicMock(return_value=_rendered(_paginated_markdown(1)))
+            assert proc2.process(img, output_path=out).exit_code == 0
+            assert proc2._converter.call_count == 1
+
+        import json
+
+        meta = json.loads((out / "page_0001_png" / "metadata.json").read_text())
+        assert meta["model"] == "marker-b"
+
+    def test_pages_flag_with_image_input_omits_page_range_from_converter(
+        self, monkeypatch, tmp_path
+    ):
+        import sys
+        import types
+
+        img = tmp_path / "page_0001.png"
+        Image.new("RGB", (24, 24), color="white").save(img)
+        out = tmp_path / "out"
+
+        with patch.object(OCRProcessor, "_load_models"):
+            proc = OCRProcessor(Config(pages="1-3"))
+        proc._artifact_dict = {}
+        proc._converter = MagicMock()
+
+        mock_img_conv = MagicMock(return_value=_rendered(_paginated_markdown(1)))
+        mock_pdf_converter = MagicMock(return_value=mock_img_conv)
+        fake_pdf_mod = types.ModuleType("marker.converters.pdf")
+        fake_pdf_mod.PdfConverter = mock_pdf_converter  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "marker", types.ModuleType("marker"))
+        monkeypatch.setitem(sys.modules, "marker.converters", types.ModuleType("marker.converters"))
+        monkeypatch.setitem(sys.modules, "marker.converters.pdf", fake_pdf_mod)
+
+        outcome = proc.process(img, output_path=out)
+
+        assert outcome.exit_code == 0
+        _, kwargs = mock_pdf_converter.call_args
+        assert "page_range" not in kwargs["config"]
+        assert proc._converter.call_count == 0
+        assert mock_img_conv.call_count == 1
