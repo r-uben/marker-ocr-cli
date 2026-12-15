@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ocr_output_contract import (
     DocMetadata,
@@ -45,18 +45,21 @@ from PIL import Image
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
-from marker_ocr.config import Config
+from marker_ocr.config import DEFAULT_MODEL, Config
 from marker_ocr.utils import (
     SUPPORTED_EXTENSIONS,
     format_file_size,
+    is_image_file,
+    is_supported_file,
+    redact_credentials,
 )
 
 logger = logging.getLogger(__name__)
 
 #: Backend identifier recorded in metadata. Marker is local layout-aware OCR.
 BACKEND = "marker-pdf"
-#: Model identifier recorded in metadata (marker's Surya + Texify stack).
-MODEL = "marker"
+#: Default model identifier recorded in metadata (marker's Surya + Texify stack).
+MODEL = DEFAULT_MODEL
 
 # Shared console instance — CLI sets .quiet on this directly
 console = Console()
@@ -211,7 +214,9 @@ class OCRProcessor:
     def __init__(self, config: Config):
         """Initialize the OCR processor and load models."""
         self.config = config
-        self._converter = None
+        self._artifact_dict: Any = None
+        self._converter: Any = None
+        self._image_converter: Any = None
         self._load_models()
 
     def _load_models(self) -> None:
@@ -224,16 +229,42 @@ class OCRProcessor:
         self._converter = PdfConverter(artifact_dict=self._artifact_dict, config=marker_config)
         logger.info("Loaded Marker models")
 
+    def _get_converter(self, file_path: Path) -> Any:
+        """Return the converter suitable for ``file_path``.
+
+        ``ImageProvider`` raises if ``page_range`` contains indices >= 1, so
+        when ``--pages`` is set alongside an image input, use a converter whose
+        config omits ``page_range`` while sharing the loaded model weights.
+        """
+        if is_image_file(file_path):
+            marker_config = self.config.to_marker_config()
+            if "page_range" in marker_config:
+                if self._image_converter is None:
+                    from marker.converters.pdf import PdfConverter
+
+                    img_config = {k: v for k, v in marker_config.items() if k != "page_range"}
+                    self._image_converter = PdfConverter(
+                        artifact_dict=self._artifact_dict, config=img_config
+                    )
+                return self._image_converter
+        return self._converter
+
     # ------------------------------------------------------------------
     # Conversion (marker boundary)
     # ------------------------------------------------------------------
 
     def process_file(self, file_path: Path, show_progress: bool = True) -> OCRResult:
-        """Process a single PDF file through marker and recover per-page text."""
+        """Process a single PDF or image file through marker and recover per-page text."""
         start_time = time.time()
-        self.config.validate_file_size(file_path)
 
         try:
+            if not is_supported_file(file_path):
+                raise ValueError(f"Unsupported file type: {file_path.suffix or '(no extension)'}")
+            self.config.validate_file_size(file_path)
+            converter = self._get_converter(file_path)
+            if converter is None:
+                raise RuntimeError("Marker converter is not initialized")
+
             if show_progress and not self.config.quiet:
                 with Progress(
                     SpinnerColumn(),
@@ -242,9 +273,9 @@ class OCRProcessor:
                     transient=True,
                 ) as progress:
                     progress.add_task("Running Marker pipeline...", total=None)
-                    rendered = self._converter(str(file_path))
+                    rendered = converter(str(file_path))
             else:
-                rendered = self._converter(str(file_path))
+                rendered = converter(str(file_path))
 
             images = {}
             if hasattr(rendered, "images") and rendered.images:
@@ -269,36 +300,38 @@ class OCRProcessor:
             )
 
             # Page-count validation: cross-check the recovered page count against
-            # the actual PDF page count (constrained to the --pages subset when
+            # the actual PDF/image page count (constrained to the --pages subset when
             # given) so a missing/false split is not silently recorded as a
             # complete render with the wrong count. A shortfall is a partial.
             expected = self._expected_page_count(file_path)
             if expected is not None and result.page_count < expected:
                 result.error = (
-                    f"Recovered {result.page_count} page(s) but the PDF has "
+                    f"Recovered {result.page_count} page(s) but the document has "
                     f"{expected} (marker dropped or failed to split pages)"
                 )
                 result.degraded = True  # -> Status.PARTIAL (see OCRResult.status)
             return result
         except Exception as e:
-            logger.error(f"Error processing {file_path}: {e}")
+            safe_error = redact_credentials(str(e))
+            logger.error(f"Error processing {file_path}: {safe_error}")
             return OCRResult(
                 file_path=file_path,
                 pages=[],
                 success=False,
-                error=str(e),
+                error=safe_error,
                 processing_time=time.time() - start_time,
             )
 
     def _expected_page_count(self, file_path: Path) -> int | None:
         """Best-effort expected page count for validation (None if unknown).
 
-        Returns the number of pages marker should have produced: the size of the
-        requested ``--pages`` subset when one is given, otherwise the PDF's real
-        page count. Returns ``None`` (validation disabled) when the count cannot
-        be determined, so a probe failure never turns a good render into a
-        spurious partial.
+        Returns 1 for image files; for PDFs, returns the size of the requested
+        ``--pages`` subset when one is given, otherwise the PDF's real page
+        count. Returns ``None`` when the count cannot be determined so a probe
+        failure never turns a good render into a spurious partial.
         """
+        if is_image_file(file_path):
+            return 1
         page_range = self.config.parse_page_range()
         if page_range is not None:
             return len(page_range) or None
@@ -324,29 +357,26 @@ class OCRProcessor:
         """Write the aggregated markdown + figures for one document.
 
         Layout is determined entirely by the contract package:
-        ``<output_root>/<rel/dir>/<stem>/<stem>.md`` plus a ``figures/`` folder.
-        Pages are emitted under ``## Page N`` headers (no frontmatter); figures
-        are normalised to PNG and named ``figure_<N>_page<P>.png``.
+        ``<output_root>/<rel/dir>/<stem>/<stem>.md`` (or ``<stem>_<ext>/<stem>.md``
+        for images) plus a ``figures/`` folder. Pages are emitted under
+        ``## Page N`` headers (no frontmatter); figures are normalised to PNG and
+        named ``figure_<N>_page<P>.png``.
 
-        Marker inlines figure references into its body as ``![](<key>)`` where
-        ``<key>`` is byte-identical to the image-dict key. We save each figure and
-        rewrite those inline ``src`` targets IN PLACE to the resolving
-        ``./figures/figure_<N>_page<P>.png`` path. We do NOT append a separate
-        ``## Figures`` section: the prior approach left marker's original inline
-        link dangling (it pointed at a file that was never written under that
-        name) while duplicating a correct link at the end. For a figure that
-        FAILS to save we strip its inline reference entirely (rather than leaving
-        a dangling ``![](<key>)``), so a PARTIAL document still has no broken
-        local image links.
+        Failed documents (``Status.FAILED``) never write placeholder markdown
+        such as ``*[OCR Failed]*``; any stale markdown from an earlier run is
+        removed, and the failure lives in ``metadata.json`` only.
         """
         doc_dir = doc_dir_for(output_root, rel_key)
         doc_dir.mkdir(parents=True, exist_ok=True)
-        markdown_path = markdown_path_for(doc_dir, rel_key)
+        markdown_path = Path(markdown_path_for(doc_dir, rel_key))
 
-        if result.pages:
-            body = assemble_pages(result.page_texts, page_numbers=result.page_numbers)
-        else:
-            body = "*[OCR Failed]*\n"
+        if result.status is Status.FAILED:
+            # Never emit *[OCR Failed]* placeholders as valid pages; remove any
+            # stale markdown left over from a prior run on --reprocess failure.
+            markdown_path.unlink(missing_ok=True)
+            return markdown_path
+
+        body = assemble_pages(result.page_texts, page_numbers=result.page_numbers)
 
         # Save figures and rewrite the inline links the body already carries.
         link_map, failed_keys = self._save_figures(result, doc_dir)
@@ -497,7 +527,7 @@ class OCRProcessor:
         if isinstance(img, (bytes, bytearray)):
             return Image.open(io.BytesIO(bytes(img)))
         if hasattr(img, "save"):  # already PIL-like
-            return img  # type: ignore[return-value]
+            return cast(Image.Image, img)
         raise TypeError(f"Unsupported image value type: {type(img)!r}")
 
     @staticmethod
@@ -533,7 +563,7 @@ class OCRProcessor:
             "force_ocr": bool(self.config.force_ocr),
             "pages": page_range,  # normalised list[int] | None
         }
-        return run_fingerprint(model=MODEL, backend=BACKEND, extra=extra)
+        return str(run_fingerprint(model=self.config.resolved_model, backend=BACKEND, extra=extra))
 
     def _build_doc_metadata(
         self,
@@ -545,28 +575,28 @@ class OCRProcessor:
         """Assemble the per-document metadata record from a result."""
         status = result.status
         # Record the error/diagnostic for any non-clean status (failed/partial).
-        error = None if status is Status.COMPLETED else result.error
+        raw_error = None if status is Status.COMPLETED else result.error
+        error = redact_credentials(raw_error) if raw_error else None
         # failure_checksum so building the FAILED/PARTIAL record for an unreadable
         # input does not itself raise (which would re-trip the SYS-02 abort): it
         # returns the real digest if the file is still readable, else the canonical
-        # ``sha256:`` UNREADABLE_CHECKSUM sentinel (v0.1.3). The conformance harness
-        # requires a ``sha256:`` checksum even on a failure record, so the old ""
-        # fallback is non-conforming. The sentinel never matches a real sha256:, so
-        # the doc is correctly reprocessed (never skipped as "completed") later.
+        # ``sha256:`` UNREADABLE_CHECKSUM sentinel (v0.1.3).
         checksum = (
             sha256_checksum(file_path)
             if status is Status.COMPLETED
             else failure_checksum(file_path)
         )
+        output_rel = "" if status is Status.FAILED else str(markdown_path.relative_to(output_root))
+        pages = 0 if status is Status.FAILED else result.page_count
         return DocMetadata(
             status=status,
             checksum=checksum,
-            model=MODEL,
+            model=self.config.resolved_model,
             backend=BACKEND,
             processing_time=result.processing_time,
             timestamp=utc_timestamp(),
-            output_path=str(markdown_path.relative_to(output_root)),
-            pages=result.page_count,
+            output_path=output_rel,
+            pages=pages,
             error=error,
             fingerprint=self.fingerprint,
         )
@@ -581,9 +611,9 @@ class OCRProcessor:
     ) -> tuple[DocMetadata, Path]:
         """Write markdown, figures, and BOTH metadata levels for one document.
 
-        Always writes output (markdown + per-doc + root metadata) regardless of
-        success, so failures are recorded with ``status=failed`` per the canon.
-        Returns ``(metadata, markdown_path)``.
+        Always writes metadata (per-doc + root) regardless of success, so
+        failures are recorded with ``status=failed`` per the canon. Returns
+        ``(metadata, markdown_path)``.
         """
         markdown_path = self.save_results(result, output_root, rel_key)
         meta = self._build_doc_metadata(result, file_path, markdown_path, output_root)
@@ -591,6 +621,24 @@ class OCRProcessor:
         write_doc_metadata(doc_dir, rel_key, meta)
         index.record(rel_key, meta)
         return meta, markdown_path
+
+    def _persist_failure(
+        self,
+        error: str,
+        file_path: Path,
+        output_root: Path,
+        rel_key: str,
+        index: RootIndex,
+    ) -> DocMetadata:
+        """Persist durable ``status=failed`` metadata for an unexpected error."""
+        synthesized = OCRResult(
+            file_path=file_path,
+            pages=[],
+            success=False,
+            error=redact_credentials(error),
+        )
+        meta, _ = self._persist(synthesized, file_path, output_root, rel_key, index)
+        return meta
 
     # ------------------------------------------------------------------
     # Orchestration
@@ -647,24 +695,31 @@ class OCRProcessor:
         console.print(f"[blue]Processing:[/blue] {file_path}")
         console.print(f"[blue]Output:[/blue] {output_root}\n")
 
-        result = self.process_file(file_path)
-        meta, markdown_path = self._persist(result, file_path, output_root, rel_key, index)
-        outcome.add(
-            meta.status,
-            detail=None if meta.status is Status.COMPLETED else rel_key,
-            # Only a real (non-placeholder) output is emitted to the scripting
-            # surface; a FAILED doc's placeholder .md must not be echoed as a
-            # written path that a pipeline would ingest as success.
-            output_path=str(markdown_path) if meta.status is not Status.FAILED else None,
-        )
-
-        if meta.status is Status.COMPLETED:
-            console.print("\n[green]Success[/green]")
-            console.print(
-                f"[dim]Time: {result.processing_time:.2f}s | Pages: {result.page_count}[/dim]"
+        try:
+            result = self.process_file(file_path)
+            meta, markdown_path = self._persist(result, file_path, output_root, rel_key, index)
+            failure_detail = f"{rel_key}: {meta.error}" if meta.error else rel_key
+            outcome.add(
+                meta.status,
+                detail=None if meta.status is Status.COMPLETED else failure_detail,
+                # Only a real (non-placeholder) output is emitted to the scripting
+                # surface; a FAILED doc has no markdown file on disk.
+                output_path=str(markdown_path) if meta.status is not Status.FAILED else None,
             )
-        else:
-            console.print(f"\n[red]Failed ({meta.status.value}):[/red] {meta.error}")
+
+            if meta.status is Status.COMPLETED:
+                console.print("\n[green]Success[/green]")
+                console.print(
+                    f"[dim]Time: {result.processing_time:.2f}s | Pages: {result.page_count}[/dim]"
+                )
+            else:
+                console.print(f"\n[red]Failed ({meta.status.value}):[/red] {meta.error}")
+        except Exception as e:
+            safe_error = redact_credentials(str(e))
+            logger.error(f"Error processing {rel_key}: {safe_error}")
+            self._persist_failure(safe_error, file_path, output_root, rel_key, index)
+            outcome.add(Status.FAILED, detail=f"{rel_key}: {safe_error}")
+            console.print(f"\n[red]Failed:[/red] {safe_error}")
         return outcome
 
     def _process_directory(
@@ -687,6 +742,8 @@ class OCRProcessor:
         files = list(iter_input_files(dir_path, output_root, SUPPORTED_EXTENSIONS))
         if not files:
             console.print("[yellow]No supported files found[/yellow]")
+            if self.config.quiet:
+                logger.warning("No supported files found in %s", dir_path)
             return outcome
 
         files_to_process: list[tuple[Path, str]] = []
@@ -729,17 +786,25 @@ class OCRProcessor:
                 file_size = "?"
             console.print(f"[cyan]{rel_key}[/cyan] ({file_size})")
 
-            result = self.process_file(file_path, show_progress=False)
-            meta, markdown_path = self._persist(result, file_path, output_root, rel_key, index)
-            outcome.add(
-                meta.status,
-                detail=None if meta.status is Status.COMPLETED else rel_key,
-                output_path=str(markdown_path) if meta.status is not Status.FAILED else None,
-            )
-            if meta.status is Status.COMPLETED:
-                console.print(f"  [green]OK[/green] ({result.processing_time:.1f}s)\n")
-            else:
-                console.print(f"  [red]{meta.status.value.upper()}: {meta.error}[/red]\n")
+            try:
+                result = self.process_file(file_path, show_progress=False)
+                meta, markdown_path = self._persist(result, file_path, output_root, rel_key, index)
+                failure_detail = f"{rel_key}: {meta.error}" if meta.error else rel_key
+                outcome.add(
+                    meta.status,
+                    detail=None if meta.status is Status.COMPLETED else failure_detail,
+                    output_path=str(markdown_path) if meta.status is not Status.FAILED else None,
+                )
+                if meta.status is Status.COMPLETED:
+                    console.print(f"  [green]OK[/green] ({result.processing_time:.1f}s)\n")
+                else:
+                    console.print(f"  [red]{meta.status.value.upper()}: {meta.error}[/red]\n")
+            except Exception as e:
+                safe_error = redact_credentials(str(e))
+                logger.error(f"Error processing {rel_key}: {safe_error}")
+                self._persist_failure(safe_error, file_path, output_root, rel_key, index)
+                outcome.add(Status.FAILED, detail=f"{rel_key}: {safe_error}")
+                console.print(f"  [red]ERROR: {safe_error}[/red]\n")
 
         total_time = time.time() - start_time
         total = outcome.completed + outcome.failed + outcome.partial

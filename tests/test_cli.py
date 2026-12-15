@@ -30,9 +30,12 @@ class TestCLIBasics:
     def test_cli_shows_options(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert result.exit_code == 0
+        assert "--output" in result.output
         assert "--output-dir" in result.output
+        assert "--model" in result.output
         assert "--dry-run" in result.output
         assert "--quiet" in result.output
+        assert "--verbose" in result.output
         assert "--pages" in result.output
         assert "--force-ocr" in result.output
         assert "--reprocess" in result.output
@@ -133,3 +136,123 @@ class TestQuietMode:
     def test_quiet_dry_run(self, runner, sample_pdf):
         result = runner.invoke(cli, [str(sample_pdf), "--dry-run", "--quiet"])
         assert "Marker OCR" not in result.output
+
+
+class TestHomogeneousCLI:
+    """Tests for fleet-uniform CLI flags, image-dir support, and stderr errors."""
+
+    def test_dry_run_image_directory(self, runner, tmp_path):
+        from PIL import Image
+
+        img_dir = tmp_path / "pages"
+        img_dir.mkdir()
+        Image.new("RGB", (10, 10)).save(img_dir / "page_0001.png")
+        Image.new("RGB", (10, 10)).save(img_dir / "page_0002.png")
+
+        result = runner.invoke(cli, [str(img_dir), "--dry-run"])
+        assert result.exit_code == 0
+        assert "page_0001.png" in result.output
+        assert "page_0002.png" in result.output
+
+    def test_unsupported_single_file_writes_stderr_and_exits_nonzero(self, runner, tmp_path):
+        bad = tmp_path / "notes.txt"
+        bad.write_text("hello")
+        result = runner.invoke(cli, [str(bad), "--quiet"])
+        assert result.exit_code != 0
+        assert result.stdout == ""
+        assert "Unsupported file type" in result.stderr
+
+    def test_output_alias_and_model_flag_plumbed_end_to_end(self, runner, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        from PIL import Image
+
+        from marker_ocr.processor import OCRProcessor
+
+        img_dir = tmp_path / "pages"
+        img_dir.mkdir()
+        Image.new("RGB", (10, 10)).save(img_dir / "page_0002.png")
+        out_dir = tmp_path / "custom_out"
+
+        def fake_convert(path_str: str) -> MagicMock:
+            out = MagicMock()
+            out.markdown = "\n\n{0}" + ("-" * 48) + "\n\nPage 2 OCR text"
+            out.images = {}
+            return out
+
+        with (
+            patch.object(OCRProcessor, "_load_models"),
+            patch.object(OCRProcessor, "_get_converter", return_value=fake_convert),
+        ):
+            result = runner.invoke(
+                cli,
+                [
+                    str(img_dir),
+                    "--output",
+                    str(out_dir),
+                    "--model",
+                    "marker-custom",
+                    "-q",
+                    "-v",
+                ],
+            )
+
+        assert result.exit_code == 0
+        expected_md = out_dir / "page_0002_png" / "page_0002.md"
+        assert expected_md.exists()
+        assert result.stdout.strip() == str(expected_md)
+        import json
+
+        meta = json.loads((out_dir / "page_0002_png" / "metadata.json").read_text())
+        assert meta["model"] == "marker-custom"
+
+    def test_partial_image_dir_failure_preserves_good_pages_and_redacts_stderr(
+        self, runner, tmp_path, monkeypatch
+    ):
+        from unittest.mock import MagicMock, patch
+
+        from PIL import Image
+
+        from marker_ocr.processor import OCRProcessor
+
+        monkeypatch.setenv("GEMINI_API_KEY", "secret-key-must-never-leak")
+        img_dir = tmp_path / "pages"
+        img_dir.mkdir()
+        Image.new("RGB", (10, 10)).save(img_dir / "page_0001.png")
+        Image.new("RGB", (10, 10)).save(img_dir / "page_0002.png")
+        out_dir = tmp_path / "out"
+
+        def fake_convert(path_str: str) -> MagicMock:
+            if path_str.endswith("page_0002.png"):
+                raise RuntimeError(
+                    "HTTP 503 finish_reason=SAFETY key=secret-key-must-never-leak\n"
+                    "Bearer tok_leak_123"
+                )
+            out = MagicMock()
+            out.markdown = "\n\n{0}" + ("-" * 48) + "\n\nPage 1 text"
+            out.images = {}
+            return out
+
+        with (
+            patch.object(OCRProcessor, "_load_models"),
+            patch.object(OCRProcessor, "_get_converter", return_value=fake_convert),
+        ):
+            result = runner.invoke(
+                cli,
+                [str(img_dir), "-o", str(out_dir), "-q"],
+            )
+
+        assert result.exit_code == 1
+        # Succeeded page is preserved on disk and emitted on stdout under -q
+        good_md = out_dir / "page_0001_png" / "page_0001.md"
+        bad_md = out_dir / "page_0002_png" / "page_0002.md"
+        assert good_md.exists()
+        assert not bad_md.exists()
+        assert result.stdout.strip() == str(good_md)
+        # Clean structured error on last line of stderr, no leaked secrets
+        last_line = result.stderr.strip().splitlines()[-1]
+        assert "page_0002.png" in last_line
+        assert "HTTP 503" in last_line
+        assert "finish_reason=SAFETY" in last_line
+        assert "secret-key-must-never-leak" not in result.stderr
+        assert "tok_leak_123" not in result.stderr

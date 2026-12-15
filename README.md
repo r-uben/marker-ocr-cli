@@ -76,18 +76,18 @@ marker-ocr paper.pdf --force-ocr
 Usage: marker-ocr [OPTIONS] INPUT_PATH
 
 Options:
-  -o, --output-dir PATH           Output directory (default: <input-parent>/ocr/)
-  --pages TEXT                    Page range (e.g., '0-5' or '1,3,5')
-  --force-ocr                     Force OCR on all pages regardless of embedded text
-
-  --device [auto|cpu|cuda|mps]    Inference device (default: cpu on Apple Silicon)
-  --reprocess                     Reprocess already-processed files
-  --dry-run                       List files without loading models
-  -q, --quiet                     Suppress logs; emit one written .md path per line
-  -v, --verbose                   Enable verbose/debug output
-  --info                          Show system and device info
-  --version                       Show version
-  --help                          Show this message
+  -o, --output, --output-dir PATH  Output root (default: <input-parent>/ocr/)
+  --model TEXT                     Model identifier (default: marker / $MARKER_MODEL)
+  --pages TEXT                     Page range (e.g., '0-5' or '1,3,5')
+  --force-ocr                      Force OCR on all pages regardless of embedded text
+  --device [auto|cpu|cuda|mps]     Inference device (default: cpu on Apple Silicon)
+  --reprocess                      Reprocess already-processed files
+  --dry-run                        List files without loading models
+  -q, --quiet                      Suppress logs; emit one written .md path per line
+  -v, --verbose                    Enable verbose/debug output
+  --info                           Show system and device info
+  --version                        Show version
+  --help                           Show this message
 ```
 
 ## Output structure
@@ -142,7 +142,7 @@ uv run mypy marker_ocr/ --ignore-missing-imports
 
 ## Limitations
 
-- PDF only (Marker processes PDFs natively)
+- Supported inputs: PDF and raster images (JPG, PNG, WEBP, GIF, BMP, TIFF)
 - First run downloads ~2 GB of model weights
 - CPU-only is usable but slow for large batches
 

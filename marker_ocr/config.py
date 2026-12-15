@@ -4,12 +4,16 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+#: Default model identifier recorded in metadata (Marker's Surya + Texify stack).
+DEFAULT_MODEL = "marker"
+
 
 @dataclass
 class Config:
     """Configuration settings for Marker OCR."""
 
     # Processing
+    model: str | None = None
     pages: str | None = None
     force_ocr: bool = False
     device: str | None = None
@@ -20,6 +24,13 @@ class Config:
     output_dir: Path | None = None
     verbose: bool = False
     quiet: bool = False
+
+    @property
+    def resolved_model(self) -> str:
+        """Return the effective model identifier for metadata and fingerprinting."""
+        if self.model and self.model.strip():
+            return self.model.strip()
+        return DEFAULT_MODEL
 
     def apply_device(self) -> None:
         """Set TORCH_DEVICE env var before Marker imports.
@@ -45,11 +56,19 @@ class Config:
         pages: list[int] = []
         for part in self.pages.split(","):
             part = part.strip()
+            if not part:
+                continue
             if "-" in part:
-                start, end = part.split("-", 1)
-                pages.extend(range(int(start), int(end) + 1))
+                start_str, end_str = part.split("-", 1)
+                start, end = int(start_str), int(end_str)
+                if start < 0 or end < start:
+                    raise ValueError(f"Invalid page range: {part!r}")
+                pages.extend(range(start, end + 1))
             else:
-                pages.append(int(part))
+                page_idx = int(part)
+                if page_idx < 0:
+                    raise ValueError(f"Invalid page index: {part!r}")
+                pages.append(page_idx)
         return sorted(set(pages))
 
     def to_marker_config(self) -> dict:
@@ -70,8 +89,10 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        """Load configuration (no env vars needed for local model)."""
-        return cls()
+        """Load configuration from environment variables (defaults if unset)."""
+        model = os.environ.get("MARKER_MODEL") or None
+        device = os.environ.get("TORCH_DEVICE") or None
+        return cls(model=model, device=device)
 
     def validate_file_size(self, file_path: Path) -> None:
         """Validate file size is within limits."""
